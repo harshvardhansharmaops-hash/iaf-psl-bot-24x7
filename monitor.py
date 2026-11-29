@@ -1106,41 +1106,118 @@ def handle_dl_command(chat_id: str, arg: str):
         send_msg(chat_id, f"✅ Done! <b>{sent}</b> PDF Telegram me bhej di gayi.")
 
 # ─── ADMIN CONTROL PANEL ──────────────────────────────────────────────────
+def _fetch_chat_meta(cid: str) -> dict:
+    """Fetches chat metadata (type, title/name, username, invite_link) from Telegram."""
+    meta = {
+        "cid": cid,
+        "type": "group" if cid.startswith("-") else "private",
+        "title": cid,
+        "username": "",
+        "invite_link": "",
+    }
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getChat", params={"chat_id": cid}, timeout=5)
+        if r.status_code == 200 and r.json().get("ok"):
+            c = r.json()["result"]
+            ctype = c.get("type", meta["type"])
+            meta["type"] = ctype
+            if ctype == "private":
+                full_name = " ".join(x for x in [c.get("first_name", ""), c.get("last_name", "")] if x).strip()
+                meta["title"] = full_name or cid
+                meta["username"] = c.get("username", "")
+            else:
+                meta["title"] = c.get("title") or cid
+                meta["username"] = c.get("username", "")
+                inv = c.get("invite_link") or (f"https://t.me/{c['username']}" if c.get("username") else "")
+                if not inv:
+                    try:
+                        cr = requests.post(
+                            f"https://api.telegram.org/bot{BOT_TOKEN}/createChatInviteLink",
+                            data={"chat_id": cid, "name": "IAF Bot Panel"},
+                            timeout=5,
+                        )
+                        if cr.status_code == 200 and cr.json().get("ok"):
+                            inv = cr.json()["result"].get("invite_link", "")
+                    except Exception:
+                        pass
+                meta["invite_link"] = inv
+    except Exception:
+        pass
+    return meta
+
 def build_admin_panel(chats: set) -> tuple:
     muted = load_muted_chats()
-    text = (
-        f"👑 <b>IAF Cloud Monitor — Admin Control Panel</b>\n\n"
-        f"👤 <b>Owner ID:</b> <code>{ADMIN_ID}</code>\n"
-        f"👥 <b>Connected Chats:</b> {len(chats)}\n"
-        f"🔇 <b>Muted Groups:</b> {len(muted)}\n\n"
-        f"Niche kisi bhi group ko <b>Mute/Unmute</b> ya <b>Remove</b> kar sakte hain:"
-    )
-    inline_keyboard = []
+    groups = []
+    privates = []
+
     for cid in sorted(list(chats)):
-        if cid == ADMIN_ID:
-            continue
-        title = cid
-        try:
-            r = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getChat", params={"chat_id": cid}, timeout=5)
-            if r.status_code == 200:
-                cdata = r.json().get("result", {})
-                title = cdata.get("title") or cdata.get("first_name") or cid
-        except Exception:
-            pass
-        is_m = cid in muted
-        m_btn = {
-            "text": f"🔊 Unmute: {title[:15]}" if is_m else f"🔇 Mute: {title[:15]}",
-            "callback_data": f"adm_unmute:{cid}" if is_m else f"adm_mute:{cid}",
-        }
-        l_btn = {"text": "❌ Leave", "callback_data": f"adm_leave:{cid}"}
-        inline_keyboard.append([m_btn, l_btn])
+        meta = _fetch_chat_meta(cid)
+        if meta["type"] in ("group", "supergroup", "channel") or cid.startswith("-"):
+            groups.append(meta)
+        else:
+            privates.append(meta)
+
+    lines = [
+        "👑 <b>IAF Cloud Monitor — Admin Control Panel</b>\n",
+        f"👥 <b>GROUPS SECTION ({len(groups)}):</b>",
+    ]
+
+    inline_keyboard = []
+
+    if groups:
+        for g in groups:
+            cid = g["cid"]
+            is_m = cid in muted
+            st = "🔇 Muted" if is_m else "🔔 Active"
+            inv_str = html_lib.escape(g["invite_link"]) if g["invite_link"] else "<i>Not available (Bot admin nahi hai)</i>"
+            lines.append(
+                f"• <b>{html_lib.escape(g['title'])}</b> ({st})\n"
+                f"  🆔 Group ID: <code>{cid}</code>\n"
+                f"  🔗 Invite Link: {inv_str}"
+            )
+            inline_keyboard.append([
+                {
+                    "text": f"🔊 Unmute: {g['title'][:15]}" if is_m else f"🔇 Mute: {g['title'][:15]}",
+                    "callback_data": f"adm_unmute:{cid}" if is_m else f"adm_mute:{cid}",
+                },
+                {"text": "❌ Leave", "callback_data": f"adm_leave:{cid}"},
+            ])
+    else:
+        lines.append("• <i>Koi group connected nahi hai</i>")
+
+    lines.append(f"\n💬 <b>CHATS SECTION ({len(privates)}):</b>")
+    if privates:
+        for p in privates:
+            cid = p["cid"]
+            uname = f" (@{html_lib.escape(p['username'])})" if p["username"] else ""
+            if cid == ADMIN_ID:
+                lines.append(
+                    f"• <b>{html_lib.escape(p['title'])}</b>{uname} (👑 Owner — Always Active)\n"
+                    f"  🆔 Chat ID: <code>{cid}</code>"
+                )
+            else:
+                is_m = cid in muted
+                st = "🔇 Muted" if is_m else "🔔 Active"
+                lines.append(
+                    f"• <b>{html_lib.escape(p['title'])}</b>{uname} ({st})\n"
+                    f"  🆔 Chat ID: <code>{cid}</code>"
+                )
+                inline_keyboard.append([
+                    {
+                        "text": f"🔊 Unmute: {p['title'][:15]}" if is_m else f"🔇 Mute: {p['title'][:15]}",
+                        "callback_data": f"adm_unmute:{cid}" if is_m else f"adm_mute:{cid}",
+                    },
+                    {"text": "❌ Remove", "callback_data": f"adm_leave:{cid}"},
+                ])
+    else:
+        lines.append("• <i>Koi personal chat connected nahi hai</i>")
 
     inline_keyboard.append([
-        {"text": "🔇 Mute All Groups", "callback_data": "adm_mute:all"},
+        {"text": "🔇 Mute All Others", "callback_data": "adm_mute:all"},
         {"text": "🔊 Unmute All", "callback_data": "adm_unmute:all"},
     ])
     inline_keyboard.append([{"text": "🔄 Refresh Panel", "callback_data": "adm_refresh"}])
-    return text, {"inline_keyboard": inline_keyboard}
+    return "\n".join(lines), {"inline_keyboard": inline_keyboard}
 
 # ─── TELEGRAM COMMAND & BUTTON PROCESSOR ─────────────────────────────────
 def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) -> bool:
