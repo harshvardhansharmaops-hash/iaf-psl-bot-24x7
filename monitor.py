@@ -464,10 +464,12 @@ def fetch_page(url: str) -> tuple:
         except Exception as e:
             log.warning("  [Direct] Error: %s", str(e)[:80])
 
-    # Method 2: Try previously cached proxy first (with 1 quick retry)
+    # Method 2: Try previously cached proxy first (with gentle delay & retry for 48KB Home page)
     saved_p = _load_saved_proxy()
     if saved_p:
-        for t in (8, 11):
+        for idx_t, t in enumerate((10, 14)):
+            if idx_t > 0:
+                time.sleep(0.7)
             ok_p, ok_html, _ = _fetch_via_proxy(saved_p, url, timeout=t)
             if ok_html:
                 LAST_WORKING_METHOD = "in_proxy"
@@ -481,13 +483,18 @@ def fetch_page(url: str) -> tuple:
         CACHED_PROXY_POOL = []
         candidates = load_indian_proxies()
 
+    # Keep known reliable Indian proxies prioritized at top of batch
+    for priority_p in ("socks5h://103.163.244.106:1080", "socks5h://103.176.187.228:9090"):
+        if priority_p not in candidates:
+            candidates = [priority_p] + candidates
+
     batch_size = 20
     seen_codes = {}
     for i in range(0, len(candidates), batch_size):
         batch = candidates[i:i + batch_size]
         pool = ThreadPoolExecutor(max_workers=len(batch))
         try:
-            futures = [pool.submit(_fetch_via_proxy, p, url, 7) for p in batch]
+            futures = [pool.submit(_fetch_via_proxy, p, url, 10) for p in batch]
             for fut in as_completed(futures):
                 ok_p, ok_html, p_code = fut.result()
                 if p_code:
@@ -510,6 +517,8 @@ def fetch_page(url: str) -> tuple:
 
     # Reset proxy pool for next run if none worked this batch
     CACHED_PROXY_POOL = []
+    if seen_codes and not last_http_status:
+        return 504, None, "Proxy Timeout"
     return last_http_status or 403, None, "Blocked/Failed"
 
 def probe_pdf_exists(url: str) -> bool:
@@ -810,7 +819,10 @@ def run_check(chats: set, stats: dict, send_heartbeat: bool = False) -> str:
         used_method = method
 
         if not html:
-            page_statuses[page_name] = f"HTTP {status} (Blocked)" if status else "Timeout/Error"
+            page_statuses[page_name] = (
+                "Proxy Timeout (Retrying)" if status == 504 else
+                (f"HTTP {status} (Blocked)" if status else "Timeout/Error")
+            )
             continue
 
         page_statuses[page_name] = f"HTTP {status} ✅ ({method})"
@@ -1093,6 +1105,43 @@ def handle_dl_command(chat_id: str, arg: str):
     elif sent:
         send_msg(chat_id, f"✅ Done! <b>{sent}</b> PDF Telegram me bhej di gayi.")
 
+# ─── ADMIN CONTROL PANEL ──────────────────────────────────────────────────
+def build_admin_panel(chats: set) -> tuple:
+    muted = load_muted_chats()
+    text = (
+        f"👑 <b>IAF Cloud Monitor — Admin Control Panel</b>\n\n"
+        f"👤 <b>Owner ID:</b> <code>{ADMIN_ID}</code>\n"
+        f"👥 <b>Connected Chats:</b> {len(chats)}\n"
+        f"🔇 <b>Muted Groups:</b> {len(muted)}\n\n"
+        f"Niche kisi bhi group ko <b>Mute/Unmute</b> ya <b>Remove</b> kar sakte hain:"
+    )
+    inline_keyboard = []
+    for cid in sorted(list(chats)):
+        if cid == ADMIN_ID:
+            continue
+        title = cid
+        try:
+            r = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getChat", params={"chat_id": cid}, timeout=5)
+            if r.status_code == 200:
+                cdata = r.json().get("result", {})
+                title = cdata.get("title") or cdata.get("first_name") or cid
+        except Exception:
+            pass
+        is_m = cid in muted
+        m_btn = {
+            "text": f"🔊 Unmute: {title[:15]}" if is_m else f"🔇 Mute: {title[:15]}",
+            "callback_data": f"adm_unmute:{cid}" if is_m else f"adm_mute:{cid}",
+        }
+        l_btn = {"text": "❌ Leave", "callback_data": f"adm_leave:{cid}"}
+        inline_keyboard.append([m_btn, l_btn])
+
+    inline_keyboard.append([
+        {"text": "🔇 Mute All Groups", "callback_data": "adm_mute:all"},
+        {"text": "🔊 Unmute All", "callback_data": "adm_unmute:all"},
+    ])
+    inline_keyboard.append([{"text": "🔄 Refresh Panel", "callback_data": "adm_refresh"}])
+    return text, {"inline_keyboard": inline_keyboard}
+
 # ─── TELEGRAM COMMAND & BUTTON PROCESSOR ─────────────────────────────────
 def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) -> bool:
     """
@@ -1152,6 +1201,42 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                 elif cb_data.startswith("dl:") and cb_chat:
                     answer_callback(cb_id, "PDF fetch kar raha hoon...")
                     handle_dl_command(cb_chat, cb_data.split(":", 1)[1])
+                elif cb_data.startswith(("adm_mute:", "adm_unmute:", "adm_leave:", "adm_refresh")) and cb_chat and cb_msg_id:
+                    cb_from = str(cb.get("from", {}).get("id", ""))
+                    if cb_from != ADMIN_ID:
+                        answer_callback(cb_id, "⛔ Access Denied!")
+                        continue
+                    if cb_data.startswith("adm_mute:"):
+                        tgt = cb_data.split(":", 1)[1]
+                        if tgt == "all":
+                            for gc in list(chats):
+                                if gc != ADMIN_ID:
+                                    save_muted_chat(gc)
+                            answer_callback(cb_id, "🔇 Sabhi groups mute ho gaye!")
+                        else:
+                            save_muted_chat(tgt)
+                            answer_callback(cb_id, f"🔇 Group {tgt} muted!")
+                    elif cb_data.startswith("adm_unmute:"):
+                        tgt = cb_data.split(":", 1)[1]
+                        if tgt == "all":
+                            clear_muted_chats()
+                            answer_callback(cb_id, "🔊 Sabhi groups unmute ho gaye!")
+                        else:
+                            remove_muted_chat(tgt)
+                            answer_callback(cb_id, f"🔊 Group {tgt} unmuted!")
+                    elif cb_data.startswith("adm_leave:"):
+                        tgt = cb_data.split(":", 1)[1]
+                        try:
+                            requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/leaveChat", data={"chat_id": tgt}, timeout=6)
+                        except Exception:
+                            pass
+                        remove_registered_chat(tgt, chats)
+                        remove_muted_chat(tgt)
+                        answer_callback(cb_id, f"✅ Removed {tgt}!")
+                    elif cb_data == "adm_refresh":
+                        answer_callback(cb_id, "🔄 Refreshed!")
+                    p_text, p_markup = build_admin_panel(chats)
+                    edit_msg(cb_chat, cb_msg_id, p_text, reply_markup=p_markup)
                 continue
 
             msg = update.get("message") or update.get("channel_post") or {}
@@ -1183,6 +1268,7 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                     "• <code>/heartbeat on</code> / <code>off</code> - 5-min status update ON/OFF\n"
                     "• <code>/mute</code> - Group alerts mute karein (updates sirf personal chat me aayenge)\n"
                     "• <code>/unmute</code> - Group alerts wapas normal chalu karein\n"
+                    "• <code>/admin</code> - Admin control panel (Owner only)\n"
                     "• <code>/help</code> - Ye menu\n\n"
                     "⚡ <i>04 December Enrolment List release hote hi PDF turant yahan bhej di jayegi!</i>"
                 )
@@ -1282,6 +1368,13 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                         clear_muted_chats()
                         send_msg(ADMIN_ID, "🔔 Sabhi muted groups <b>UNMUTE</b> kar diye gaye hain! Ab sab jagah normal ki tarah updates jayenge.")
 
+            elif cmd in ("/admin", "/chats", "/manage"):
+                if not is_owner:
+                    send_msg(chat_id, "⛔ <i>Ye command sirf Bot Owner ke liye reserved hai!</i>")
+                    continue
+                p_text, p_markup = build_admin_panel(chats)
+                send_msg(ADMIN_ID, p_text, reply_markup=p_markup)
+
         save_update_id(last_id)
 
     except Exception as e:
@@ -1300,6 +1393,7 @@ def setup_commands():
             {"command": "heartbeat", "description": "🔔 Har 5-min status msg ON/OFF karein"},
             {"command": "mute",      "description": "🔇 Group alerts mute karein (sirf personal chat)"},
             {"command": "unmute",    "description": "🔊 Group alerts wapas normal on karein"},
+            {"command": "admin",     "description": "👑 Admin panel (Owner only)"},
             {"command": "help",      "description": "ℹ️ Help aur bot info"},
         ]
         requests.post(
