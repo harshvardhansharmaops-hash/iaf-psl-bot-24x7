@@ -703,13 +703,13 @@ def is_psl_pdf(name: str) -> bool:
         "normalisation", "exam", "instructions", "omr", "tutorial", "mock",
         "diploma", "checklist", "nc_", "non-combatant",
         "2023", "2024", "2025", "01_2025", "02_2025", "01_2026",
-        "26112026", "26nov2026", "not in psl", "not_in_psl",
+        "not in psl", "not_in_psl", "not%20in%20psl",
     ]
     if any(b in clean for b in blacklist):
         return False
     whitelist = [
         "psl", "provisional", "enrolment", "enrol", "ss_men", "ss_women",
-        "os_men", "os_women", "science_subjects", "other_than_science", "additional_psl",
+        "os_men", "os_women", "science_subjects", "other_than_science", "additional_psl", "additional",
     ]
     return any(w in clean for w in whitelist)
 
