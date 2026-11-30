@@ -1,12 +1,12 @@
 {
-  "total_checks": 2541,
-  "total_runs": 888,
+  "total_checks": 2544,
+  "total_runs": 889,
   "pdfs_found": 0,
-  "last_check": "30 Nov 2026, 17:58:42 IST",
-  "last_method": "Indian Proxy",
+  "last_check": "30 Nov 2026, 18:04:19 IST",
+  "last_method": "Proxy Tunnel",
   "last_page_statuses": {
-    "EDCIL Agniveervayu PSL Page": "HTTP 200 \u2705 (Indian Proxy)",
-    "EDCIL Agniveervayu Home": "HTTP 200 \u2705 (Indian Proxy)"
+    "EDCIL Agniveervayu PSL Page": "HTTP 200 \u2705 (Proxy Tunnel)",
+    "EDCIL Agniveervayu Home": "HTTP 200 \u2705 (Proxy Tunnel)"
   },
   "heartbeat": false,
   "commands_synced": true
