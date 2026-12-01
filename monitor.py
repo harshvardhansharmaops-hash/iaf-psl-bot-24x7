@@ -76,6 +76,7 @@ MUTED_FILE     = STATE_DIR / "muted_chats.txt"
 STATS_FILE         = STATE_DIR / "stats.json"
 DEMO_FILE          = STATE_DIR / "last_demo_pdfs.json"
 WORKING_PROXY_FILE = STATE_DIR / "working_proxy.txt"
+PENDING_SEND_FILE  = STATE_DIR / "pending_send.json"
 
 STATE_DIR.mkdir(exist_ok=True)
 
@@ -141,6 +142,29 @@ def load_snapshots() -> dict:
 
 def save_snapshots(snapshots: dict):
     SNAPSHOT_FILE.write_text(json.dumps(snapshots, indent=1, ensure_ascii=False), encoding="utf-8")
+
+def load_pending_send() -> dict:
+    if PENDING_SEND_FILE.exists():
+        try:
+            return json.loads(PENDING_SEND_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"awaiting": False, "text": "", "sent_to": []}
+
+def save_pending_send(data: dict):
+    PENDING_SEND_FILE.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+
+def send_plain_msg(chat_id: str, text: str) -> bool:
+    """Sends a literal text message without HTML parsing so custom user text never breaks."""
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            data={"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True},
+            timeout=15,
+        )
+        return r.ok
+    except Exception:
+        return False
 
 def extract_clean_snapshot(html: str) -> list:
     """Extracts meaningful visible text lines + PDF links (ignores scripts/tokens/whitespace)."""
@@ -1219,6 +1243,40 @@ def build_admin_panel(chats: set) -> tuple:
     inline_keyboard.append([{"text": "🔄 Refresh Panel", "callback_data": "adm_refresh"}])
     return "\n".join(lines), {"inline_keyboard": inline_keyboard}
 
+def build_send_picker(chats: set, pending: dict) -> tuple:
+    msg_text = pending.get("text", "")
+    sent_to = set(pending.get("sent_to", []))
+    preview = html_lib.escape(msg_text[:700]) + ("..." if len(msg_text) > 700 else "")
+    body = (
+        f"📤 <b>Select Group / Chat to Send Message</b>\n\n"
+        f"💬 <b>Message Preview:</b>\n<code>{preview}</code>\n\n"
+        f"Niche se choose karein kahan bhejna hai:"
+    )
+    groups, privates = [], []
+    for cid in sorted(list(chats)):
+        meta = _fetch_chat_meta(cid)
+        if meta["type"] in ("group", "supergroup", "channel") or cid.startswith("-"):
+            groups.append(meta)
+        else:
+            privates.append(meta)
+
+    inline_keyboard = []
+    for g in groups:
+        cid = g["cid"]
+        prefix = "✅ Sent: " if cid in sent_to else "👥 "
+        inline_keyboard.append([{"text": f"{prefix}{g['title'][:24]}", "callback_data": f"snd_one:{cid}"}])
+    for p in privates:
+        cid = p["cid"]
+        label = f"{p['title']} (You)" if cid == ADMIN_ID else p["title"]
+        prefix = "✅ Sent: " if cid in sent_to else "💬 "
+        inline_keyboard.append([{"text": f"{prefix}{label[:24]}", "callback_data": f"snd_one:{cid}"}])
+
+    inline_keyboard.append([
+        {"text": "📢 Send to ALL Others", "callback_data": "snd_all"},
+        {"text": "❌ Close", "callback_data": "snd_close"},
+    ])
+    return body, {"inline_keyboard": inline_keyboard}
+
 # ─── TELEGRAM COMMAND & BUTTON PROCESSOR ─────────────────────────────────
 def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) -> bool:
     """
@@ -1314,6 +1372,44 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                         answer_callback(cb_id, "🔄 Refreshed!")
                     p_text, p_markup = build_admin_panel(chats)
                     edit_msg(cb_chat, cb_msg_id, p_text, reply_markup=p_markup)
+                elif cb_data.startswith(("snd_one:", "snd_all", "snd_close")) and cb_chat and cb_msg_id:
+                    cb_from = str(cb.get("from", {}).get("id", ""))
+                    if cb_from != ADMIN_ID:
+                        answer_callback(cb_id, "⛔ Access Denied!")
+                        continue
+                    pending = load_pending_send()
+                    msg_to_send = pending.get("text", "")
+                    if cb_data == "snd_close":
+                        save_pending_send({"awaiting": False, "text": "", "sent_to": []})
+                        answer_callback(cb_id, "Closed")
+                        edit_msg(cb_chat, cb_msg_id, "✅ <b>/send closed.</b>")
+                        continue
+                    if not msg_to_send:
+                        answer_callback(cb_id, "❌ Message expire ho gaya, /send dubara use karein.")
+                        continue
+                    sent_to = set(pending.get("sent_to", []))
+                    if cb_data.startswith("snd_one:"):
+                        tgt = cb_data.split(":", 1)[1]
+                        if send_plain_msg(tgt, msg_to_send):
+                            sent_to.add(tgt)
+                            pending["sent_to"] = list(sent_to)
+                            save_pending_send(pending)
+                            answer_callback(cb_id, "✅ Message bhej diya gaya!")
+                        else:
+                            answer_callback(cb_id, "❌ Send fail hua!")
+                    elif cb_data == "snd_all":
+                        cnt = 0
+                        for gc in list(chats):
+                            if gc != ADMIN_ID and gc not in sent_to:
+                                if send_plain_msg(gc, msg_to_send):
+                                    sent_to.add(gc)
+                                    cnt += 1
+                                time.sleep(0.25)
+                        pending["sent_to"] = list(sent_to)
+                        save_pending_send(pending)
+                        answer_callback(cb_id, f"📢 {cnt} chats/groups me bhej diya gaya!")
+                    s_text, s_markup = build_send_picker(chats, pending)
+                    edit_msg(cb_chat, cb_msg_id, s_text, reply_markup=s_markup)
                 continue
 
             msg = update.get("message") or update.get("channel_post") or {}
@@ -1326,6 +1422,14 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                 continue
 
             save_registered_chat(chat_id, chats)
+            pending_send = load_pending_send()
+            if chat_id == ADMIN_ID and pending_send.get("awaiting") and not text.startswith("/"):
+                pending_send = {"awaiting": False, "text": text, "sent_to": []}
+                save_pending_send(pending_send)
+                s_text, s_markup = build_send_picker(chats, pending_send)
+                send_msg(ADMIN_ID, s_text, reply_markup=s_markup)
+                continue
+
             parts = text.split(maxsplit=1)
             cmd = parts[0].lower().split("@")[0].strip()
             arg = parts[1].strip() if len(parts) > 1 else ""
@@ -1345,6 +1449,7 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                     "• <code>/heartbeat on</code> / <code>off</code> - 5-min status update ON/OFF\n"
                     "• <code>/mute</code> - Group alerts mute karein (updates sirf personal chat me aayenge)\n"
                     "• <code>/unmute</code> - Group alerts wapas normal chalu karein\n"
+                    "• <code>/send</code> - Kisi group/chat ko choose karke message bhejein (Owner only)\n"
                     "• <code>/admin</code> - Admin control panel (Owner only)\n"
                     "• <code>/help</code> - Ye menu\n\n"
                     "⚡ <i>04 December Enrolment List release hote hi PDF turant yahan bhej di jayegi!</i>"
@@ -1452,6 +1557,31 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                 p_text, p_markup = build_admin_panel(chats)
                 send_msg(ADMIN_ID, p_text, reply_markup=p_markup)
 
+            elif cmd == "/send":
+                if not is_owner:
+                    send_msg(chat_id, "⛔ <i>Ye command sirf Bot Owner ke liye reserved hai!</i>")
+                    continue
+                if arg:
+                    pending_send = {"awaiting": False, "text": arg, "sent_to": []}
+                    save_pending_send(pending_send)
+                    s_text, s_markup = build_send_picker(chats, pending_send)
+                    send_msg(ADMIN_ID, s_text, reply_markup=s_markup)
+                else:
+                    save_pending_send({"awaiting": True, "text": "", "sent_to": []})
+                    send_msg(
+                        ADMIN_ID,
+                        "✍️ <b>Custom Message Bhejne ke liye Ready!</b>\n\n"
+                        "Ab wo message type karke bhejein jo aapko kisi group/chat me bhejna hai.\n"
+                        "Uske baad main aapse choose karwaunga ki kis chat/group me bhejna hai.\n\n"
+                        "<i>(Cancel karne ke liye <code>/cancel</code> bhejein.)</i>"
+                    )
+
+            elif cmd == "/cancel":
+                if not is_owner:
+                    continue
+                save_pending_send({"awaiting": False, "text": "", "sent_to": []})
+                send_msg(ADMIN_ID, "❌ Pending <code>/send</code> action cancel kar diya gaya hai.")
+
         save_update_id(last_id)
 
     except Exception as e:
@@ -1470,6 +1600,7 @@ def setup_commands():
             {"command": "heartbeat", "description": "🔔 Har 5-min status msg ON/OFF karein"},
             {"command": "mute",      "description": "🔇 Group alerts mute karein (sirf personal chat)"},
             {"command": "unmute",    "description": "🔊 Group alerts wapas normal on karein"},
+            {"command": "send",      "description": "📤 Group/Chat choose karke custom message bhejein"},
             {"command": "admin",     "description": "👑 Admin panel (Owner only)"},
             {"command": "help",      "description": "ℹ️ Help aur bot info"},
         ]
