@@ -77,6 +77,8 @@ STATS_FILE         = STATE_DIR / "stats.json"
 DEMO_FILE          = STATE_DIR / "last_demo_pdfs.json"
 WORKING_PROXY_FILE = STATE_DIR / "working_proxy.txt"
 PENDING_SEND_FILE  = STATE_DIR / "pending_send.json"
+SENT_MSGS_FILE     = STATE_DIR / "sent_messages.json"
+PENDING_ADMIN_FILE = STATE_DIR / "pending_admin_action.json"
 
 STATE_DIR.mkdir(exist_ok=True)
 
@@ -154,6 +156,56 @@ def load_pending_send() -> dict:
 def save_pending_send(data: dict):
     PENDING_SEND_FILE.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
 
+def load_sent_msgs() -> list:
+    if SENT_MSGS_FILE.exists():
+        try:
+            return json.loads(SENT_MSGS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return []
+
+def save_sent_msgs(items: list):
+    SENT_MSGS_FILE.write_text(json.dumps(items[-25:], indent=1, ensure_ascii=False), encoding="utf-8")
+
+def record_sent_msg(chat_id: str, msg_id: int, preview: str):
+    if not msg_id:
+        return
+    items = load_sent_msgs()
+    clean_prev = " ".join(re.sub(r"<[^>]+>", "", str(preview)).split())[:65]
+    items.append({
+        "cid": str(chat_id),
+        "mid": int(msg_id),
+        "preview": clean_prev or "Message",
+        "ts": datetime.now(IST).strftime("%d %b %H:%M"),
+    })
+    save_sent_msgs(items)
+
+def delete_tg_msg(chat_id: str, msg_id: int) -> tuple:
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage",
+            data={"chat_id": chat_id, "message_id": msg_id},
+            timeout=10,
+        )
+        if r.ok and r.json().get("ok"):
+            items = [x for x in load_sent_msgs() if not (str(x.get("cid")) == str(chat_id) and int(x.get("mid", 0)) == int(msg_id))]
+            save_sent_msgs(items)
+            return True, ""
+        return False, r.json().get("description", r.text[:120])
+    except Exception as e:
+        return False, str(e)[:120]
+
+def load_pending_admin() -> dict:
+    if PENDING_ADMIN_FILE.exists():
+        try:
+            return json.loads(PENDING_ADMIN_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+def save_pending_admin(data: dict):
+    PENDING_ADMIN_FILE.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+
 def send_plain_msg(chat_id: str, text: str) -> bool:
     """Sends a literal text message without HTML parsing so custom user text never breaks."""
     try:
@@ -162,6 +214,12 @@ def send_plain_msg(chat_id: str, text: str) -> bool:
             data={"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True},
             timeout=15,
         )
+        if r.ok:
+            try:
+                mid = r.json().get("result", {}).get("message_id")
+                record_sent_msg(chat_id, mid, text)
+            except Exception:
+                pass
         return r.ok
     except Exception:
         return False
@@ -617,7 +675,7 @@ def remove_registered_chat(chat_id: str, chats: set = None):
                  if ln.strip() and ln.strip() != chat_id]
         CHATS_FILE.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
-def send_msg(chat_id: str, text: str, reply_markup: dict = None) -> str:
+def send_msg(chat_id: str, text: str, reply_markup: dict = None, track: bool = True) -> str:
     """Returns 'ok', 'kicked', or 'error'."""
     if len(text) > MAX_TG_MSG_LEN:
         text = text[:MAX_TG_MSG_LEN]
@@ -641,11 +699,17 @@ def send_msg(chat_id: str, text: str, reply_markup: dict = None) -> str:
                 return "kicked"
             if reply_markup:
                 payload.pop("reply_markup", None)
-                requests.post(
+                r = requests.post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
                     data=payload,
                     timeout=15,
                 )
+        if r.ok and track and not reply_markup:
+            try:
+                mid = r.json().get("result", {}).get("message_id")
+                record_sent_msg(chat_id, mid, text)
+            except Exception:
+                pass
         return "ok" if r.ok else "error"
     except Exception as e:
         log.error("Send msg failed for %s: %s", chat_id, e)
@@ -672,6 +736,12 @@ def send_pdf(chat_id: str, pdf_bytes: bytes, filename: str, caption: str) -> boo
             files={"document": (filename, pdf_bytes, "application/pdf")},
             timeout=60,
         )
+        if resp.ok:
+            try:
+                mid = resp.json().get("result", {}).get("message_id")
+                record_sent_msg(chat_id, mid, f"📄 {filename}")
+            except Exception:
+                pass
         return resp.ok
     except Exception as e:
         log.error("Send PDF failed for %s: %s", chat_id, e)
@@ -1194,18 +1264,23 @@ def build_admin_panel(chats: set) -> tuple:
             is_m = cid in muted
             st = "🔇 Muted" if is_m else "🔔 Active"
             inv_str = html_lib.escape(g["invite_link"]) if g["invite_link"] else "<i>Not available (Bot admin nahi hai)</i>"
+            admin_info = get_bot_admin_info(cid)
+            adm_badge = " | 🛡️ Bot Admin" if admin_info["is_admin"] else ""
             lines.append(
-                f"• <b>{html_lib.escape(g['title'])}</b> ({st})\n"
+                f"• <b>{html_lib.escape(g['title'])}</b> ({st}{adm_badge})\n"
                 f"  🆔 Group ID: <code>{cid}</code>\n"
                 f"  🔗 Invite Link: {inv_str}"
             )
-            inline_keyboard.append([
+            row = [
                 {
-                    "text": f"🔊 Unmute: {g['title'][:15]}" if is_m else f"🔇 Mute: {g['title'][:15]}",
+                    "text": f"🔊 Unmute: {g['title'][:13]}" if is_m else f"🔇 Mute: {g['title'][:13]}",
                     "callback_data": f"adm_unmute:{cid}" if is_m else f"adm_mute:{cid}",
                 },
                 {"text": "❌ Leave", "callback_data": f"adm_leave:{cid}"},
-            ])
+            ]
+            if admin_info["is_admin"]:
+                row.insert(1, {"text": "🛡️ Admin", "callback_data": f"ga_open:{cid}"})
+            inline_keyboard.append(row)
     else:
         lines.append("• <i>Koi group connected nahi hai</i>")
 
@@ -1240,8 +1315,172 @@ def build_admin_panel(chats: set) -> tuple:
         {"text": "🔇 Mute All Others", "callback_data": "adm_mute:all"},
         {"text": "🔊 Unmute All", "callback_data": "adm_unmute:all"},
     ])
-    inline_keyboard.append([{"text": "🔄 Refresh Panel", "callback_data": "adm_refresh"}])
+    inline_keyboard.append([
+        {"text": "🗑️ Delete Bot Msgs", "callback_data": "del_open"},
+        {"text": "🔄 Refresh Panel", "callback_data": "adm_refresh"},
+    ])
     return "\n".join(lines), {"inline_keyboard": inline_keyboard}
+
+def get_bot_admin_info(cid: str) -> dict:
+    info = {
+        "is_admin": False, "can_delete": False, "can_restrict": False,
+        "can_pin": False, "can_invite": False, "can_change_info": False,
+    }
+    try:
+        bot_id = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
+        if not bot_id:
+            return info
+        r = requests.get(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/getChatMember",
+            params={"chat_id": cid, "user_id": bot_id},
+            timeout=5,
+        )
+        if r.ok and r.json().get("ok"):
+            res = r.json()["result"]
+            if res.get("status") in ("administrator", "creator"):
+                info["is_admin"] = True
+                is_creator = res.get("status") == "creator"
+                info["can_delete"] = is_creator or bool(res.get("can_delete_messages"))
+                info["can_restrict"] = is_creator or bool(res.get("can_restrict_members"))
+                info["can_pin"] = is_creator or bool(res.get("can_pin_messages"))
+                info["can_invite"] = is_creator or bool(res.get("can_invite_users"))
+                info["can_change_info"] = is_creator or bool(res.get("can_change_info"))
+    except Exception:
+        pass
+    return info
+
+def build_delete_panel(chats: set) -> tuple:
+    items = load_sent_msgs()
+    name_map = {}
+    for x in items:
+        cid = str(x.get("cid", ""))
+        if cid not in name_map:
+            name_map[cid] = _fetch_chat_meta(cid)["title"]
+
+    lines = [
+        "🗑️ <b>Delete Bot Messages Panel</b>\n",
+        f"Recent tracked bot messages: <b>{len(items)}</b>",
+        "Niche kisi bhi message par tap karke use Telegram se delete kar sakte hain:\n",
+    ]
+    inline_keyboard = []
+    for item in reversed(items[-10:]):
+        cid = str(item.get("cid", ""))
+        mid = item.get("mid")
+        cname = name_map.get(cid, cid)
+        prev = item.get("preview", "Message")
+        ts = item.get("ts", "")
+        lines.append(f"• <b>{html_lib.escape(cname[:18])}</b> ({ts}): <code>{html_lib.escape(prev[:40])}</code>")
+        inline_keyboard.append([{
+            "text": f"🗑️ {cname[:12]} | {prev[:20]}",
+            "callback_data": f"del_one:{cid}:{mid}",
+        }])
+
+    if not items:
+        lines.append("<i>Abhi koi recent message tracked nahi hai.</i>")
+
+    if items:
+        inline_keyboard.append([
+            {"text": "🗑️ Delete ALL Recent", "callback_data": "del_all"},
+            {"text": "🔄 Refresh", "callback_data": "del_refresh"},
+        ])
+    inline_keyboard.append([
+        {"text": "🔙 Admin Panel", "callback_data": "adm_refresh"},
+        {"text": "❌ Close", "callback_data": "del_close"},
+    ])
+    return "\n".join(lines), {"inline_keyboard": inline_keyboard}
+
+def build_group_admin_selector(chats: set) -> tuple:
+    admin_groups = []
+    for cid in sorted(list(chats)):
+        if cid == ADMIN_ID:
+            continue
+        meta = _fetch_chat_meta(cid)
+        if meta["type"] in ("group", "supergroup", "channel") or cid.startswith("-"):
+            ainfo = get_bot_admin_info(cid)
+            if ainfo["is_admin"]:
+                admin_groups.append(meta)
+
+    if len(admin_groups) == 1:
+        return build_group_admin_panel(admin_groups[0]["cid"])
+
+    lines = [
+        "🛡️ <b>Group Admin Control Panel</b>\n",
+        f"Groups jahan bot Admin hai: <b>{len(admin_groups)}</b>\n",
+    ]
+    kb = []
+    for g in admin_groups:
+        lines.append(f"• <b>{html_lib.escape(g['title'])}</b> (<code>{g['cid']}</code>)")
+        kb.append([{"text": f"🛡️ Open: {g['title'][:24]}", "callback_data": f"ga_open:{g['cid']}"}])
+    if not admin_groups:
+        lines.append("<i>Bot abhi kisi group me Admin nahi hai. Pehle bot ko group me Admin banayein.</i>")
+    kb.append([{"text": "🔙 Admin Panel", "callback_data": "adm_refresh"}])
+    return "\n".join(lines), {"inline_keyboard": kb}
+
+def build_group_admin_panel(cid: str) -> tuple:
+    meta = _fetch_chat_meta(cid)
+    ainfo = get_bot_admin_info(cid)
+    members_count = "?"
+    is_locked = False
+    try:
+        mc = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getChatMemberCount", params={"chat_id": cid}, timeout=5)
+        if mc.ok and mc.json().get("ok"):
+            members_count = str(mc.json()["result"])
+        gc = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getChat", params={"chat_id": cid}, timeout=5)
+        if gc.ok and gc.json().get("ok"):
+            perms = gc.json()["result"].get("permissions", {})
+            if perms and perms.get("can_send_messages") is False:
+                is_locked = True
+    except Exception:
+        pass
+
+    rights = []
+    if ainfo["can_delete"]: rights.append("Delete")
+    if ainfo["can_restrict"]: rights.append("Ban/Lock")
+    if ainfo["can_pin"]: rights.append("Pin")
+    if ainfo["can_invite"]: rights.append("Invite")
+    if ainfo["can_change_info"]: rights.append("Info")
+    rights_str = ", ".join(rights) if rights else "None (Make bot Admin)"
+    inv_str = html_lib.escape(meta["invite_link"]) if meta["invite_link"] else "<i>N/A</i>"
+    lock_badge = "🔒 LOCKED (Only Admins)" if is_locked else "🔓 UNLOCKED (Members can chat)"
+
+    text = (
+        f"🛡️ <b>Group Admin Rights Panel</b>\n\n"
+        f"👥 <b>Group:</b> {html_lib.escape(meta['title'])}\n"
+        f"🆔 <b>Group ID:</b> <code>{cid}</code>\n"
+        f"👤 <b>Members:</b> {members_count}\n"
+        f"🔐 <b>Chat Mode:</b> {lock_badge}\n"
+        f"⚡ <b>Bot Rights:</b> {rights_str}\n"
+        f"🔗 <b>Invite Link:</b> {inv_str}\n\n"
+        f"<i>Tip: Group me kisi user ke message par reply karke <code>/del</code>, <code>/pin</code>, <code>/ban</code>, <code>/unban</code> bhi chala sakte hain!</i>"
+    )
+    kb = []
+    if is_locked:
+        kb.append([{"text": "🔓 Unlock Group (Allow Chat)", "callback_data": f"ga_unlock:{cid}"}])
+    else:
+        kb.append([{"text": "🔒 Lock Group (Mute Members)", "callback_data": f"ga_lock:{cid}"}])
+
+    kb.append([
+        {"text": "📌 Pin Last Bot Msg", "callback_data": f"ga_pinlast:{cid}"},
+        {"text": "📍 Unpin All", "callback_data": f"ga_unpinall:{cid}"},
+    ])
+    kb.append([
+        {"text": "🔗 New Invite Link", "callback_data": f"ga_newlink:{cid}"},
+        {"text": "👮 Admins List", "callback_data": f"ga_admins:{cid}"},
+    ])
+    kb.append([
+        {"text": "✏️ Rename Group", "callback_data": f"ga_asktitle:{cid}"},
+        {"text": "📝 Set Group Bio", "callback_data": f"ga_askdesc:{cid}"},
+    ])
+    kb.append([
+        {"text": "🚫 Ban User ID", "callback_data": f"ga_askban:{cid}"},
+        {"text": "🔓 Unban User ID", "callback_data": f"ga_askunban:{cid}"},
+    ])
+    kb.append([
+        {"text": "🗑️ Delete Bot Msgs", "callback_data": "del_open"},
+        {"text": "🔄 Refresh", "callback_data": f"ga_open:{cid}"},
+    ])
+    kb.append([{"text": "🔙 Back to /admin", "callback_data": "adm_refresh"}])
+    return text, {"inline_keyboard": kb}
 
 def build_send_picker(chats: set, pending: dict) -> tuple:
     msg_text = pending.get("text", "")
@@ -1410,6 +1649,115 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                         answer_callback(cb_id, f"📢 {cnt} chats/groups me bhej diya gaya!")
                     s_text, s_markup = build_send_picker(chats, pending)
                     edit_msg(cb_chat, cb_msg_id, s_text, reply_markup=s_markup)
+                elif cb_data.startswith(("del_one:", "del_all", "del_refresh", "del_open", "del_close")) and cb_chat and cb_msg_id:
+                    cb_from = str(cb.get("from", {}).get("id", ""))
+                    if cb_from != ADMIN_ID:
+                        answer_callback(cb_id, "⛔ Access Denied!")
+                        continue
+                    if cb_data == "del_close":
+                        answer_callback(cb_id, "Closed")
+                        edit_msg(cb_chat, cb_msg_id, "✅ <b>Delete panel closed.</b>")
+                        continue
+                    elif cb_data.startswith("del_one:"):
+                        _, d_cid, d_mid = cb_data.split(":", 2)
+                        ok_d, err_d = delete_tg_msg(d_cid, int(d_mid))
+                        answer_callback(cb_id, "🗑️ Message deleted!" if ok_d else f"⚠️ {err_d[:80]}")
+                    elif cb_data == "del_all":
+                        items = list(load_sent_msgs())
+                        ok_cnt = 0
+                        for it in items:
+                            ok_d, _ = delete_tg_msg(str(it.get("cid")), int(it.get("mid", 0)))
+                            if ok_d:
+                                ok_cnt += 1
+                            time.sleep(0.15)
+                        answer_callback(cb_id, f"🗑️ {ok_cnt} messages deleted!")
+                    elif cb_data in ("del_open", "del_refresh"):
+                        answer_callback(cb_id, "🔄 Updated!")
+                    d_text, d_markup = build_delete_panel(chats)
+                    edit_msg(cb_chat, cb_msg_id, d_text, reply_markup=d_markup)
+                elif cb_data.startswith("ga_") and cb_chat and cb_msg_id:
+                    cb_from = str(cb.get("from", {}).get("id", ""))
+                    if cb_from != ADMIN_ID:
+                        answer_callback(cb_id, "⛔ Access Denied!")
+                        continue
+                    action, g_cid = cb_data.split(":", 1) if ":" in cb_data else (cb_data, "")
+                    if action == "ga_open":
+                        answer_callback(cb_id, "🛡️ Group panel loaded!")
+                        ga_t, ga_m = build_group_admin_panel(g_cid)
+                        edit_msg(cb_chat, cb_msg_id, ga_t, reply_markup=ga_m)
+                    elif action in ("ga_lock", "ga_unlock"):
+                        allow = (action == "ga_unlock")
+                        perms = {
+                            "can_send_messages": allow, "can_send_audios": allow,
+                            "can_send_documents": allow, "can_send_photos": allow,
+                            "can_send_videos": allow, "can_send_video_notes": allow,
+                            "can_send_voice_notes": allow, "can_send_polls": allow,
+                            "can_send_other_messages": allow, "can_add_web_page_previews": allow,
+                        }
+                        rp = requests.post(
+                            f"https://api.telegram.org/bot{BOT_TOKEN}/setChatPermissions",
+                            json={"chat_id": g_cid, "permissions": perms},
+                            timeout=10,
+                        )
+                        if rp.ok and rp.json().get("ok"):
+                            answer_callback(cb_id, "🔓 Group Unlocked!" if allow else "🔒 Group Locked!")
+                            ga_t, ga_m = build_group_admin_panel(g_cid)
+                            edit_msg(cb_chat, cb_msg_id, ga_t, reply_markup=ga_m)
+                        else:
+                            answer_callback(cb_id, f"❌ {rp.json().get('description', 'Permission error')[:80]}")
+                    elif action == "ga_pinlast":
+                        grp_msgs = [x for x in load_sent_msgs() if str(x.get("cid")) == str(g_cid)]
+                        if not grp_msgs:
+                            answer_callback(cb_id, "⚠️ Is group me bot ka koi recent msg tracked nahi hai.")
+                        else:
+                            last_mid = grp_msgs[-1]["mid"]
+                            rp = requests.post(
+                                f"https://api.telegram.org/bot{BOT_TOKEN}/pinChatMessage",
+                                data={"chat_id": g_cid, "message_id": last_mid, "disable_notification": False},
+                                timeout=8,
+                            )
+                            answer_callback(cb_id, "📌 Pinned!" if (rp.ok and rp.json().get("ok")) else f"❌ {rp.json().get('description', 'Error')[:60]}")
+                    elif action == "ga_unpinall":
+                        rp = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/unpinAllChatMessages", data={"chat_id": g_cid}, timeout=8)
+                        answer_callback(cb_id, "📍 All unpinned!" if (rp.ok and rp.json().get("ok")) else f"❌ {rp.json().get('description', 'Error')[:60]}")
+                    elif action == "ga_newlink":
+                        rp = requests.post(
+                            f"https://api.telegram.org/bot{BOT_TOKEN}/createChatInviteLink",
+                            data={"chat_id": g_cid, "name": "Admin Generated"},
+                            timeout=8,
+                        )
+                        if rp.ok and rp.json().get("ok"):
+                            lnk = rp.json()["result"].get("invite_link", "")
+                            answer_callback(cb_id, "🔗 New Invite Link Created!")
+                            send_msg(ADMIN_ID, f"🔗 <b>New Invite Link for</b> <code>{g_cid}</code>:\n{html_lib.escape(lnk)}", track=False)
+                        else:
+                            answer_callback(cb_id, f"❌ {rp.json().get('description', 'Error')[:60]}")
+                    elif action == "ga_admins":
+                        rp = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getChatAdministrators", params={"chat_id": g_cid}, timeout=8)
+                        if rp.ok and rp.json().get("ok"):
+                            adms = rp.json()["result"]
+                            alines = [f"👮 <b>Admins in</b> <code>{g_cid}</code> ({len(adms)}):\n"]
+                            for a in adms[:25]:
+                                u = a.get("user", {})
+                                nm = " ".join(x for x in [u.get("first_name", ""), u.get("last_name", "")] if x).strip()
+                                un = f" (@{u['username']})" if u.get("username") else ""
+                                role = "👑 Owner" if a.get("status") == "creator" else "🛡️ Admin"
+                                alines.append(f"• <b>{html_lib.escape(nm)}</b>{html_lib.escape(un)} — {role} [<code>{u.get('id')}</code>]")
+                            answer_callback(cb_id, f"👮 {len(adms)} admins!")
+                            send_msg(ADMIN_ID, "\n".join(alines), track=False)
+                        else:
+                            answer_callback(cb_id, "❌ Could not fetch admins.")
+                    elif action in ("ga_asktitle", "ga_askdesc", "ga_askban", "ga_askunban"):
+                        act_map = {
+                            "ga_asktitle": ("title", "✏️ Group ka naya <b>Title / Name</b> likh kar bhejein:"),
+                            "ga_askdesc":  ("desc",  "📝 Group ki nayi <b>Description / Bio</b> likh kar bhejein:"),
+                            "ga_askban":   ("ban",   "🚫 Jis user ko Ban karna hai uska <b>Numeric User ID</b> bhejein (e.g. <code>123456789</code>):"),
+                            "ga_askunban": ("unban", "🔓 Jis user ko Unban karna hai uska <b>Numeric User ID</b> bhejein:"),
+                        }
+                        act_name, prompt_txt = act_map[action]
+                        save_pending_admin({"action": act_name, "cid": g_cid})
+                        answer_callback(cb_id, "Reply in chat!")
+                        send_msg(ADMIN_ID, f"{prompt_txt}\n\n<i>(Cancel karne ke liye <code>/cancel</code> bhejein.)</i>", track=False)
                 continue
 
             msg = update.get("message") or update.get("channel_post") or {}
@@ -1427,7 +1775,31 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                 pending_send = {"awaiting": False, "text": text, "sent_to": []}
                 save_pending_send(pending_send)
                 s_text, s_markup = build_send_picker(chats, pending_send)
-                send_msg(ADMIN_ID, s_text, reply_markup=s_markup)
+                send_msg(ADMIN_ID, s_text, reply_markup=s_markup, track=False)
+                continue
+
+            pending_adm = load_pending_admin()
+            if chat_id == ADMIN_ID and pending_adm.get("action") and not text.startswith("/"):
+                act = pending_adm["action"]
+                g_cid = pending_adm["cid"]
+                save_pending_admin({})
+                if act == "title":
+                    rp = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/setChatTitle", data={"chat_id": g_cid, "title": text[:128]}, timeout=8)
+                    send_msg(ADMIN_ID, f"✅ Group renamed to <b>{html_lib.escape(text[:128])}</b>!" if (rp.ok and rp.json().get("ok")) else f"❌ Failed: {rp.json().get('description', 'Error')}", track=False)
+                elif act == "desc":
+                    rp = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/setChatDescription", data={"chat_id": g_cid, "description": text[:255]}, timeout=8)
+                    send_msg(ADMIN_ID, "✅ Group description updated!" if (rp.ok and rp.json().get("ok")) else f"❌ Failed: {rp.json().get('description', 'Error')}", track=False)
+                elif act in ("ban", "unban"):
+                    if not text.strip().lstrip("-").isdigit():
+                        send_msg(ADMIN_ID, "❌ Invalid User ID! Numeric User ID bhejein (ya group me us user ke message par reply karke <code>/ban</code> likhein).", track=False)
+                    else:
+                        uid_num = int(text.strip())
+                        ep = "banChatMember" if act == "ban" else "unbanChatMember"
+                        payload_u = {"chat_id": g_cid, "user_id": uid_num}
+                        if act == "unban":
+                            payload_u["only_if_banned"] = True
+                        rp = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{ep}", data=payload_u, timeout=8)
+                        send_msg(ADMIN_ID, f"✅ User <code>{uid_num}</code> {act}ned!" if (rp.ok and rp.json().get("ok")) else f"❌ Failed: {rp.json().get('description', 'Error')}", track=False)
                 continue
 
             parts = text.split(maxsplit=1)
@@ -1450,6 +1822,8 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                     "• <code>/mute</code> - Group alerts mute karein (updates sirf personal chat me aayenge)\n"
                     "• <code>/unmute</code> - Group alerts wapas normal chalu karein\n"
                     "• <code>/send</code> - Kisi group/chat ko choose karke message bhejein (Owner only)\n"
+                    "• <code>/del</code> - Bot ke messages delete karein (reply ya panel)\n"
+                    "• <code>/grpadmin</code> - Group Admin Rights panel aapki chat me kholein\n"
                     "• <code>/admin</code> - Admin control panel (Owner only)\n"
                     "• <code>/help</code> - Ye menu\n\n"
                     "⚡ <i>04 December Enrolment List release hote hi PDF turant yahan bhej di jayegi!</i>"
@@ -1580,7 +1954,55 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                 if not is_owner:
                     continue
                 save_pending_send({"awaiting": False, "text": "", "sent_to": []})
-                send_msg(ADMIN_ID, "❌ Pending <code>/send</code> action cancel kar diya gaya hai.")
+                save_pending_admin({})
+                send_msg(ADMIN_ID, "❌ Pending action cancel kar diya gaya hai.", track=False)
+
+            elif cmd in ("/del", "/delete"):
+                if not is_owner:
+                    continue
+                reply_msg = msg.get("reply_to_message")
+                if reply_msg and reply_msg.get("message_id"):
+                    ok_d, err_d = delete_tg_msg(chat_id, int(reply_msg["message_id"]))
+                    if chat_id != ADMIN_ID:
+                        # Clean up owner's /del command message in group too if bot has delete rights
+                        delete_tg_msg(chat_id, int(msg.get("message_id", 0)))
+                        send_msg(ADMIN_ID, f"🗑️ Deleted message in <b>{html_lib.escape(chat_title)}</b>!" if ok_d else f"⚠️ Delete failed in {html_lib.escape(chat_title)}: {html_lib.escape(err_d)}", track=False)
+                    elif not ok_d:
+                        send_msg(ADMIN_ID, f"⚠️ Delete failed: {html_lib.escape(err_d)}", track=False)
+                else:
+                    d_text, d_markup = build_delete_panel(chats)
+                    send_msg(ADMIN_ID, d_text, reply_markup=d_markup, track=False)
+
+            elif cmd in ("/grpadmin", "/gadmin"):
+                if not is_owner:
+                    send_msg(chat_id, "⛔ <i>Ye command sirf Bot Owner ke liye reserved hai!</i>", track=False)
+                    continue
+                ga_text, ga_markup = build_group_admin_selector(chats)
+                send_msg(ADMIN_ID, ga_text, reply_markup=ga_markup, track=False)
+
+            elif cmd in ("/pin", "/unpin", "/ban", "/unban") and chat_id != ADMIN_ID:
+                if not is_owner:
+                    continue
+                reply_msg = msg.get("reply_to_message")
+                delete_tg_msg(chat_id, int(msg.get("message_id", 0)))
+                if cmd == "/pin" and reply_msg:
+                    rp = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/pinChatMessage", data={"chat_id": chat_id, "message_id": reply_msg["message_id"]}, timeout=8)
+                    send_msg(ADMIN_ID, f"📌 Pinned message in <b>{html_lib.escape(chat_title)}</b>!" if rp.ok else f"❌ Pin failed: {rp.text[:80]}", track=False)
+                elif cmd == "/unpin":
+                    ep = "unpinChatMessage" if reply_msg else "unpinAllChatMessages"
+                    pd = {"chat_id": chat_id, "message_id": reply_msg["message_id"]} if reply_msg else {"chat_id": chat_id}
+                    rp = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{ep}", data=pd, timeout=8)
+                    send_msg(ADMIN_ID, f"📍 Unpinned in <b>{html_lib.escape(chat_title)}</b>!" if rp.ok else f"❌ Unpin failed: {rp.text[:80]}", track=False)
+                elif cmd in ("/ban", "/unban") and reply_msg:
+                    target_u = reply_msg.get("from", {})
+                    t_uid = target_u.get("id")
+                    if t_uid:
+                        ep = "banChatMember" if cmd == "/ban" else "unbanChatMember"
+                        pd = {"chat_id": chat_id, "user_id": t_uid}
+                        if cmd == "/unban":
+                            pd["only_if_banned"] = True
+                        rp = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{ep}", data=pd, timeout=8)
+                        send_msg(ADMIN_ID, f"✅ {cmd[1:].title()} user <code>{t_uid}</code> in <b>{html_lib.escape(chat_title)}</b>!" if rp.ok else f"❌ Failed: {rp.text[:80]}", track=False)
 
         save_update_id(last_id)
 
@@ -1601,6 +2023,8 @@ def setup_commands():
             {"command": "mute",      "description": "🔇 Group alerts mute karein (sirf personal chat)"},
             {"command": "unmute",    "description": "🔊 Group alerts wapas normal on karein"},
             {"command": "send",      "description": "📤 Group/Chat choose karke custom message bhejein"},
+            {"command": "del",       "description": "🗑️ Bot ke messages delete karein (reply ya panel)"},
+            {"command": "grpadmin",  "description": "🛡️ Group Admin Rights panel open karein"},
             {"command": "admin",     "description": "👑 Admin panel (Owner only)"},
             {"command": "help",      "description": "ℹ️ Help aur bot info"},
         ]
