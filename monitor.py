@@ -675,6 +675,53 @@ def remove_registered_chat(chat_id: str, chats: set = None):
                  if ln.strip() and ln.strip() != chat_id]
         CHATS_FILE.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
+TERMINATION_NOTICE = (
+    "⚠️ <b>Notice: Bot Service Terminated</b>\n\n"
+    "The Owner has terminated this bot and recalled it back. "
+    "No further automated updates will be sent here."
+)
+
+def perform_leave_chat(target_cid: str, chats: set) -> tuple:
+    """Sends owner termination/recall notice before leaving and unregistering the chat."""
+    cid = str(target_cid).strip()
+    if not cid or cid == ADMIN_ID:
+        return False, "Owner chat cannot be removed."
+    meta = _fetch_chat_meta(cid)
+    title = meta.get("title") or cid
+    send_msg(cid, TERMINATION_NOTICE, track=False)
+    time.sleep(0.3)
+    is_group = meta.get("type") in ("group", "supergroup", "channel") or cid.startswith("-")
+    if is_group:
+        try:
+            requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/leaveChat", data={"chat_id": cid}, timeout=6)
+        except Exception:
+            pass
+    remove_registered_chat(cid, chats)
+    remove_muted_chat(cid)
+    log.info("👋 Recalled & left %s (%s) with termination notice.", title, cid)
+    return True, title
+
+def build_leave_picker(chats: set) -> tuple:
+    lines = [
+        "👋 <b>Recall / Terminate Bot from Group or Chat</b>\n",
+        "Kisi bhi group/chat par tap karein — bot wahan notice chhod kar (<i>'Owner has terminated this bot...'</i>) exit ho jayega:\n",
+    ]
+    kb = []
+    count = 0
+    for cid in sorted(list(chats)):
+        if cid == ADMIN_ID:
+            continue
+        count += 1
+        meta = _fetch_chat_meta(cid)
+        is_grp = meta["type"] in ("group", "supergroup", "channel") or cid.startswith("-")
+        icon = "👥" if is_grp else "💬"
+        lines.append(f"• {icon} <b>{html_lib.escape(meta['title'])}</b> (<code>{cid}</code>)")
+        kb.append([{"text": f"👋 Exit: {icon} {meta['title'][:20]}", "callback_data": f"adm_leave:{cid}"}])
+    if not count:
+        lines.append("<i>Abhi koi extra group ya chat connected nahi hai.</i>")
+    kb.append([{"text": "🔙 Admin Panel", "callback_data": "adm_refresh"}])
+    return "\n".join(lines), {"inline_keyboard": kb}
+
 def send_msg(chat_id: str, text: str, reply_markup: dict = None, track: bool = True) -> str:
     """Returns 'ok', 'kicked', or 'error'."""
     if len(text) > MAX_TG_MSG_LEN:
@@ -1600,13 +1647,10 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                             answer_callback(cb_id, f"🔊 Group {tgt} unmuted!")
                     elif cb_data.startswith("adm_leave:"):
                         tgt = cb_data.split(":", 1)[1]
-                        try:
-                            requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/leaveChat", data={"chat_id": tgt}, timeout=6)
-                        except Exception:
-                            pass
-                        remove_registered_chat(tgt, chats)
-                        remove_muted_chat(tgt)
-                        answer_callback(cb_id, f"✅ Removed {tgt}!")
+                        ok_lv, lv_info = perform_leave_chat(tgt, chats)
+                        answer_callback(cb_id, f"👋 Exited {lv_info[:30]}!" if ok_lv else lv_info[:60])
+                        if ok_lv:
+                            send_msg(ADMIN_ID, f"👋 Bot left <b>{html_lib.escape(lv_info)}</b> (<code>{tgt}</code>) after posting termination notice.", track=False)
                     elif cb_data == "adm_refresh":
                         answer_callback(cb_id, "🔄 Refreshed!")
                     p_text, p_markup = build_admin_panel(chats)
@@ -1824,6 +1868,7 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                     "• <code>/send</code> - Kisi group/chat ko choose karke message bhejein (Owner only)\n"
                     "• <code>/del</code> - Bot ke messages delete karein (reply ya panel)\n"
                     "• <code>/grpadmin</code> - Group Admin Rights panel aapki chat me kholein\n"
+                    "• <code>/leave</code> - Group/Chat me notice chhod kar bot ko exit karwayein\n"
                     "• <code>/admin</code> - Admin control panel (Owner only)\n"
                     "• <code>/help</code> - Ye menu\n\n"
                     "⚡ <i>04 December Enrolment List release hote hi PDF turant yahan bhej di jayegi!</i>"
@@ -1980,6 +2025,22 @@ def process_telegram_commands(chats: set, stats: dict, poll_timeout: int = 4) ->
                 ga_text, ga_markup = build_group_admin_selector(chats)
                 send_msg(ADMIN_ID, ga_text, reply_markup=ga_markup, track=False)
 
+            elif cmd in ("/leave", "/exit", "/recall"):
+                if not is_owner:
+                    send_msg(chat_id, "⛔ <i>Ye command sirf Bot Owner ke liye reserved hai!</i>", track=False)
+                    continue
+                if chat_id != ADMIN_ID:
+                    delete_tg_msg(chat_id, int(msg.get("message_id", 0)))
+                    ok_lv, lv_info = perform_leave_chat(chat_id, chats)
+                    if ok_lv:
+                        send_msg(ADMIN_ID, f"👋 Bot left <b>{html_lib.escape(lv_info)}</b> (<code>{chat_id}</code>) after posting termination notice.", track=False)
+                elif arg:
+                    ok_lv, lv_info = perform_leave_chat(arg.strip(), chats)
+                    send_msg(ADMIN_ID, f"👋 Bot left <b>{html_lib.escape(lv_info)}</b> (<code>{html_lib.escape(arg.strip())}</code>) after posting termination notice." if ok_lv else f"⚠️ {lv_info}", track=False)
+                else:
+                    lv_t, lv_m = build_leave_picker(chats)
+                    send_msg(ADMIN_ID, lv_t, reply_markup=lv_m, track=False)
+
             elif cmd in ("/pin", "/unpin", "/ban", "/unban") and chat_id != ADMIN_ID:
                 if not is_owner:
                     continue
@@ -2025,6 +2086,7 @@ def setup_commands():
             {"command": "send",      "description": "📤 Group/Chat choose karke custom message bhejein"},
             {"command": "del",       "description": "🗑️ Bot ke messages delete karein (reply ya panel)"},
             {"command": "grpadmin",  "description": "🛡️ Group Admin Rights panel open karein"},
+            {"command": "leave",     "description": "👋 Termination notice chhod kar group exit karein"},
             {"command": "admin",     "description": "👑 Admin panel (Owner only)"},
             {"command": "help",      "description": "ℹ️ Help aur bot info"},
         ]
